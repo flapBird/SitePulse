@@ -1,4 +1,4 @@
-import { getCachedJson, isForceRefreshDebounced, isQuotaCooldownData } from "@/lib/cache";
+import { getCachedJson, isForceRefreshDebounced, ttlWithErrorFallback } from "@/lib/cache";
 import { getCredential, getEnv } from "@/lib/env";
 import { fetchSiteFunnel, findFunnel, FUNNEL_RANGES, DEFAULT_FUNNEL_RANGE } from "@/lib/funnel";
 import { requireSession } from "@/lib/guards";
@@ -35,6 +35,7 @@ function parseRange(value: string | null): string {
 /**
  * 单站点漏斗报表：?funnel=login|purchase&range=28d&breakdown=deviceCategory
  * 缓存键只含站点 + Property + 时区 + 漏斗配置 + 拆分维度，不含全量配置 hash。
+ * 错误结果只缓存 30 秒（ttlWithErrorFallback）：部署修复或配额冷却结束后快速自愈。
  * ?refresh=1 跳过缓存读取；3 秒内重复刷新自动防抖。
  * 响应附带采集链路诊断（各步骤事件近 28 天是否有数据），
  * 用于区分「埋点未采集」与「真实零转化」。
@@ -71,7 +72,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
 
   const cred = getCredential();
   const tz = siteTimeZone(site);
-  const cacheKey = `funnel:v2:${site.id}:${site.propertyId}:${encodeURIComponent(tz)}:${funnelId}:${range}:${breakdown ?? "total"}`;
+  const cacheKey = `funnel:v3:${site.id}:${site.propertyId}:${encodeURIComponent(tz)}:${funnelId}:${range}:${breakdown ?? "total"}`;
   const forceRefresh = forceParam && !isForceRefreshDebounced(cacheKey);
 
   const result = await getCachedJson<Omit<FunnelResult, "fetchedAt"> & { eventProbe?: EventProbeRow[] }>(
@@ -85,7 +86,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
       }
       // 漏斗主体 + 采集链路诊断（并行；诊断独立缓存，失败不阻塞漏斗）
       const probeTask = getCachedJson<EventProbeRow[]>(
-        `funnel-probe:v2:${site.id}:${site.propertyId}`,
+        `funnel-probe:v3:${site.id}:${site.propertyId}`,
         PROBE_CACHE_TTL_SECONDS,
         () => probeEventAvailability(cred.cred, site).catch(() => [] as EventProbeRow[]),
       )
@@ -94,7 +95,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
       const funnel = await fetchSiteFunnel(cred.cred, site, spec, range, breakdown);
       return { ...funnel, eventProbe: await probeTask };
     },
-    { forceRefresh, skipCachingWhen: isQuotaCooldownData },
+    { forceRefresh, ttlFor: ttlWithErrorFallback(CACHE_TTL_SECONDS) },
   );
 
   return Response.json(

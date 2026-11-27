@@ -3,7 +3,7 @@ import {
   clearMemoryCache,
   getCachedJson,
   isForceRefreshDebounced,
-  isQuotaCooldownData,
+  ttlWithErrorFallback,
 } from "../lib/cache";
 
 describe("getCachedJson", () => {
@@ -55,26 +55,26 @@ describe("getCachedJson", () => {
     expect(loader).toHaveBeenCalledTimes(2);
   });
 
-  it("skipCachingWhen 命中时不写缓存", async () => {
+  it("ttlFor：错误结果按短 TTL 过期，正常结果按默认 TTL", async () => {
     clearMemoryCache();
-    let n = 0;
-    const loader = async () => ({ error: { code: "QUOTA_COOLDOWN" }, call: ++n });
-    const first = await getCachedJson("test:k5", 300, loader, { skipCachingWhen: isQuotaCooldownData });
-    const second = await getCachedJson("test:k5", 300, loader, { skipCachingWhen: isQuotaCooldownData });
-    expect(first.fromCache).toBe(false);
-    expect(second.fromCache).toBe(false);
-    expect(second.data.call).toBe(2);
+    let errorCalls = 0;
+    let okCalls = 0;
+    const t0 = new Date("2026-01-01T00:00:00Z");
+    const errorLoader = async () => ({ error: { code: "QUOTA_COOLDOWN" }, call: ++errorCalls });
+    const okLoader = async () => ({ call: ++okCalls });
+    const ttlFor = ttlWithErrorFallback(300, 30);
 
-    // 恢复正常结果后照常回写
-    const ok = await getCachedJson("test:k5", 300, async () => ({ error: undefined, call: 9 }), {
-      skipCachingWhen: isQuotaCooldownData,
-    });
-    const hit = await getCachedJson("test:k5", 300, async () => ({ error: undefined, call: 10 }), {
-      skipCachingWhen: isQuotaCooldownData,
-    });
-    expect(ok.fromCache).toBe(false);
-    expect(hit.fromCache).toBe(true);
-    expect(hit.data.call).toBe(9);
+    // 错误结果：31 秒后（短 TTL 30s）应过期并重新执行 loader
+    await getCachedJson("test:err", 300, errorLoader, { now: t0, ttlFor });
+    await getCachedJson("test:err", 300, errorLoader, { now: new Date(t0.getTime() + 31_000), ttlFor });
+    expect(errorCalls).toBe(2);
+
+    // 正常结果：300 秒内仍命中
+    await getCachedJson("test:ok", 300, okLoader, { now: t0, ttlFor });
+    await getCachedJson("test:ok", 300, okLoader, { now: new Date(t0.getTime() + 31_000), ttlFor });
+    expect(okCalls).toBe(1);
+    await getCachedJson("test:ok", 300, okLoader, { now: new Date(t0.getTime() + 301_000), ttlFor });
+    expect(okCalls).toBe(2);
   });
 });
 
@@ -95,14 +95,5 @@ describe("isForceRefreshDebounced", () => {
     expect(isForceRefreshDebounced("b", 3000, t0)).toBe(false);
     expect(isForceRefreshDebounced("a", 3000, t0 + 500)).toBe(true);
     expect(isForceRefreshDebounced("b", 3000, t0 + 500)).toBe(true);
-  });
-});
-
-describe("isQuotaCooldownData", () => {
-  it("按 error.code 识别冷却结果", () => {
-    expect(isQuotaCooldownData({ error: { code: "QUOTA_COOLDOWN" } })).toBe(true);
-    expect(isQuotaCooldownData({ error: { code: "QUOTA" } })).toBe(false);
-    expect(isQuotaCooldownData({})).toBe(false);
-    expect(isQuotaCooldownData(undefined)).toBe(false);
   });
 });

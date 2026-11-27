@@ -1,5 +1,5 @@
 import { mapWithConcurrency } from "@/lib/async";
-import { getCachedJson, isForceRefreshDebounced, isQuotaCooldownData } from "@/lib/cache";
+import { getCachedJson, isForceRefreshDebounced, ttlWithErrorFallback } from "@/lib/cache";
 import { getCredential, getEnv } from "@/lib/env";
 import { requireSession } from "@/lib/guards";
 import { MAX_CONCURRENCY, fetchSiteHistory } from "@/lib/queries";
@@ -36,6 +36,7 @@ function emptySiteHistory(siteId: string, error: ApiError): Omit<SiteHistory, "f
  * 缓存按站点拆分（键含站点 id + Property ID + 时区 + 异常阈值，不含全量配置
  * hash）：增删改站点、改名称备注只影响对应站点的缓存；只有改阈值才会整体
  * 换键（阈值参与每站点的异常判定，属预期行为）。
+ * 错误结果只缓存 30 秒（ttlWithErrorFallback）：部署修复或配置改正后快速自愈。
  * ?refresh=1 跳过缓存读取（手动刷新），3 秒内对同一站点的重复刷新自动防抖。
  */
 export async function GET(request: Request) {
@@ -51,7 +52,7 @@ export async function GET(request: Request) {
 
   const settled = await mapWithConcurrency(sites, MAX_CONCURRENCY, async (site) => {
     const tz = siteTimeZone(site);
-    const cacheKey = `history:v2:${site.id}:${site.propertyId}:${encodeURIComponent(tz)}:${threshold}`;
+    const cacheKey = `history:v3:${site.id}:${site.propertyId}:${encodeURIComponent(tz)}:${threshold}`;
     const forceRefresh = forceParam && !isForceRefreshDebounced(cacheKey);
     return getCachedJson<Omit<SiteHistory, "fetchedAt">>(
       cacheKey,
@@ -62,7 +63,7 @@ export async function GET(request: Request) {
         }
         return fetchSiteHistory(cred.cred, site, threshold);
       },
-      { forceRefresh, skipCachingWhen: isQuotaCooldownData },
+      { forceRefresh, ttlFor: ttlWithErrorFallback(CACHE_TTL_SECONDS) },
     );
   });
 

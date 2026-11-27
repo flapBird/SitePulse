@@ -1,5 +1,5 @@
 import { mapWithConcurrency } from "@/lib/async";
-import { getCachedJson, isForceRefreshDebounced, isQuotaCooldownData } from "@/lib/cache";
+import { getCachedJson, isForceRefreshDebounced, ttlWithErrorFallback } from "@/lib/cache";
 import { getCredential, getEnv } from "@/lib/env";
 import { requireSession } from "@/lib/guards";
 import { MAX_CONCURRENCY, fetchSiteRealtime } from "@/lib/queries";
@@ -19,6 +19,7 @@ const UNKNOWN_ERROR = { code: "UNKNOWN", message: "查询失败：未知错误" 
  * 缓存按站点拆分（键 = 站点 id + Property ID，不含全量配置 hash）：
  * 管理页增删改任何一个站点，只影响该站点自身的缓存，其余站点照常命中，
  * 不再出现「保存一次配置 → 全量回源风暴」。
+ * 错误结果只缓存 30 秒（ttlWithErrorFallback）：部署修复或配额冷却结束后快速自愈。
  * ?refresh=1 跳过缓存读取（手动刷新），3 秒内对同一站点的重复刷新自动防抖。
  */
 export async function GET(request: Request) {
@@ -32,7 +33,7 @@ export async function GET(request: Request) {
   const sites = loaded.config.sites;
 
   const settled = await mapWithConcurrency(sites, MAX_CONCURRENCY, async (site) => {
-    const cacheKey = `realtime:v2:${site.id}:${site.propertyId}`;
+    const cacheKey = `realtime:v3:${site.id}:${site.propertyId}`;
     const forceRefresh = forceParam && !isForceRefreshDebounced(cacheKey);
     return getCachedJson<Omit<SiteRealtime, "fetchedAt">>(
       cacheKey,
@@ -50,7 +51,7 @@ export async function GET(request: Request) {
         }
         return fetchSiteRealtime(cred.cred, site);
       },
-      { forceRefresh, skipCachingWhen: isQuotaCooldownData },
+      { forceRefresh, ttlFor: ttlWithErrorFallback(CACHE_TTL_SECONDS) },
     );
   });
 

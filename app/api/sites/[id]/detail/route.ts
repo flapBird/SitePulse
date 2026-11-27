@@ -1,4 +1,4 @@
-import { getCachedJson, isForceRefreshDebounced, isQuotaCooldownData } from "@/lib/cache";
+import { getCachedJson, isForceRefreshDebounced, ttlWithErrorFallback } from "@/lib/cache";
 import { getCredential, getEnv } from "@/lib/env";
 import { requireSession } from "@/lib/guards";
 import { DETAIL_RANGE_LABELS, fetchSiteDetail } from "@/lib/queries";
@@ -19,6 +19,7 @@ function parseRange(value: string | null): RangeKey {
  * 单站点详情：国家/设备/热门页面/流量来源 + 范围趋势。
  * 缓存键只含真正影响数据的字段（站点 + Property + 时区 + 范围），
  * 不含全量配置 hash：其他站点的增删改不再导致本站缓存失效。
+ * 错误结果只缓存 30 秒（ttlWithErrorFallback）：部署修复或配置改正后快速自愈。
  * ?refresh=1 跳过缓存读取；3 秒内重复刷新自动防抖。
  */
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
@@ -37,7 +38,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   }
 
   const cred = getCredential();
-  const cacheKey = `detail:v2:${site.id}:${site.propertyId}:${encodeURIComponent(siteTimeZone(site))}:${range}`;
+  const cacheKey = `detail:v3:${site.id}:${site.propertyId}:${encodeURIComponent(siteTimeZone(site))}:${range}`;
   const forceRefresh = forceParam && !isForceRefreshDebounced(cacheKey);
 
   const result = await getCachedJson<Omit<SiteDetail, "fetchedAt">>(
@@ -59,7 +60,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
       }
       return fetchSiteDetail(cred.cred, site, range);
     },
-    { forceRefresh, skipCachingWhen: isQuotaCooldownData },
+    { forceRefresh, ttlFor: ttlWithErrorFallback(CACHE_TTL_SECONDS) },
   );
 
   return Response.json(
