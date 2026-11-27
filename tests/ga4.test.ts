@@ -222,6 +222,35 @@ describe("配额观测与 429 熔断", () => {
     // 第一次 429 之后再无网络请求（第二次由冷却直接拦截）
     expect(apiUrls).toHaveLength(1);
   });
+
+  it("端点不支持 returnPropertyQuota 时自动降级重试，并按方法记住", async () => {
+    const { cred } = await makeTestCredentials(`q${Date.now() + 3}@test.iam.gserviceaccount.com`);
+    const { apiUrls, apiBodies } = stubGa4Fetch({
+      onApi: (_url, body) => {
+        if (body.includes("returnPropertyQuota")) {
+          return new Response(
+            JSON.stringify({
+              error: { message: 'Invalid JSON payload received. Unknown name "returnPropertyQuota": Cannot find field.' },
+            }),
+            { status: 400 },
+          );
+        }
+        return new Response(JSON.stringify({ rows: [] }), { status: 200 });
+      },
+    });
+
+    const first = await runReport(cred, "456789", { metrics: [{ name: "activeUsers" }] });
+    expect(first.rows).toEqual([]);
+    // 带字段请求 400 后，去掉字段降级重试成功
+    expect(apiUrls).toHaveLength(2);
+    expect(JSON.parse(apiBodies[0]).returnPropertyQuota).toBe(true);
+    expect("returnPropertyQuota" in JSON.parse(apiBodies[1])).toBe(false);
+
+    // 该方法已被记住：后续请求直接不带该字段，不再触发 400
+    await runReport(cred, "456789", { metrics: [{ name: "activeUsers" }] });
+    expect(apiUrls).toHaveLength(3);
+    expect("returnPropertyQuota" in JSON.parse(apiBodies[2])).toBe(false);
+  });
 });
 
 describe("parsePropertyQuota", () => {

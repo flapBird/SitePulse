@@ -316,6 +316,8 @@ const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
 
 const quotaSnapshots = new Map<string, { quota: GaPropertyQuota; observedAt: string }>();
 const quotaCooldownUntil = new Map<string, number>();
+/** 实测尚不接受 returnPropertyQuota 的方法（按方法+版本记忆，避免重复 400） */
+const quotaFieldUnsupportedMethods = new Set<string>();
 
 function parseQuotaStatus(value: unknown): GaQuotaStatus | undefined {
   if (typeof value !== "object" || value === null) return undefined;
@@ -410,6 +412,7 @@ export function markQuotaExhausted(propertyId: string, now: number = Date.now())
 export function clearQuotaStateForTest(): void {
   quotaSnapshots.clear();
   quotaCooldownUntil.clear();
+  quotaFieldUnsupportedMethods.clear();
 }
 
 interface ApiFetchOptions {
@@ -472,14 +475,20 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * 带配额防护的报表请求：冷却期内直接本地失败（不发网络请求）；429 触发熔断；
- * 请求体自动附加 returnPropertyQuota: true 以观测各属性 token 消耗。
+ * 带配额防护的报表请求：冷却期内直接本地失败（不发网络请求）；429 触发熔断。
+ *
+ * returnPropertyQuota 观测是「乐观 + 自适应」的：官方文档（2026-10）声称各报表
+ * 方法都支持该字段，但实际灰度不一致（实测 v1beta 的 runRealtimeReport 接受、
+ * runReport/batchRunReports 返回 400 Unknown name）。首次遇到不认该字段的
+ * 端点时，按方法记住并去掉字段降级重试一次；该方法此后不再携带，Google
+ * 灰度放开后观测也会自动恢复。
  */
 async function guardedFetch(
   cred: ServiceAccountCredentials,
   propertyId: string,
   url: string,
   body: unknown,
+  methodKey: string,
 ): Promise<unknown> {
   if (isQuotaCoolingDown(propertyId)) {
     const remainingSec = getQuotaCooldowns()[propertyId] ?? QUOTA_COOLDOWN_MS / 1000;
@@ -489,11 +498,34 @@ async function guardedFetch(
     );
   }
   const token = await getAccessToken(cred);
-  const request = { ...(body as Record<string, unknown>), returnPropertyQuota: true };
+  const base = body as Record<string, unknown>;
+  const quotaFieldSupported = !quotaFieldUnsupportedMethods.has(methodKey);
+  const request = quotaFieldSupported ? { ...base, returnPropertyQuota: true } : { ...base };
   try {
     return await apiFetch(url, token, request, { propertyId });
   } catch (err) {
-    if (err instanceof Ga4ApiError && err.code === "QUOTA") markQuotaExhausted(propertyId);
+    if (err instanceof Ga4ApiError && err.code === "QUOTA") {
+      markQuotaExhausted(propertyId);
+      throw err;
+    }
+    // 端点尚不支持 returnPropertyQuota（400 Unknown name）：记住该方法并降级重试
+    if (
+      quotaFieldSupported &&
+      err instanceof Ga4ApiError &&
+      err.status === 400 &&
+      err.message.includes("returnPropertyQuota")
+    ) {
+      quotaFieldUnsupportedMethods.add(methodKey);
+      console.warn(`[GA4 配额] ${methodKey} 端点暂不支持 returnPropertyQuota，已降级为不带该字段`);
+      try {
+        return await apiFetch(url, token, { ...base }, { propertyId });
+      } catch (fallbackErr) {
+        if (fallbackErr instanceof Ga4ApiError && fallbackErr.code === "QUOTA") {
+          markQuotaExhausted(propertyId);
+        }
+        throw fallbackErr;
+      }
+    }
     throw err;
   }
 }
@@ -512,7 +544,7 @@ async function postReport(
   method: "runReport" | "batchRunReports" | "runRealtimeReport",
   body: unknown,
 ): Promise<unknown> {
-  return guardedFetch(cred, propertyId, propertyUrl(propertyId, method), body);
+  return guardedFetch(cred, propertyId, propertyUrl(propertyId, method), body, method);
 }
 
 /** 标准报表（历史统计） */
@@ -710,5 +742,5 @@ export async function runFunnelReport(
     body.segments = [toApiExcludeSegment(request.excludeSegment)];
   }
   const url = `${ALPHA_API_BASE}/properties/${encodeURIComponent(propertyId)}:runFunnelReport`;
-  return (await guardedFetch(cred, propertyId, url, body)) as GaFunnelReportResponse;
+  return (await guardedFetch(cred, propertyId, url, body, "v1alpha:runFunnelReport")) as GaFunnelReportResponse;
 }
