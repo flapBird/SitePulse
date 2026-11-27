@@ -1,9 +1,9 @@
-import { getCachedJson } from "@/lib/cache";
+import { getCachedJson, isForceRefreshDebounced, isQuotaCooldownData } from "@/lib/cache";
 import { getCredential, getEnv } from "@/lib/env";
 import { fetchSiteFunnel, findFunnel, FUNNEL_RANGES, DEFAULT_FUNNEL_RANGE } from "@/lib/funnel";
 import { requireSession } from "@/lib/guards";
 import { runReport } from "@/lib/ga4";
-import { hashConfig, loadSitesConfig } from "@/lib/sites";
+import { loadSitesConfig, siteTimeZone } from "@/lib/sites";
 import { zonedDate } from "@/lib/datetime";
 import type { EventProbeRow, FunnelResult } from "@/lib/funnel";
 
@@ -11,6 +11,12 @@ export const dynamic = "force-dynamic";
 
 /** 漏斗属于延迟处理的分析报表：缓存 1 小时，手动刷新跳过读取 */
 const CACHE_TTL_SECONDS = 3600;
+
+/**
+ * 采集链路诊断独立缓存 24 小时：漏斗报表刷新不再连带重跑诊断 probe。
+ * probe 只是「近 28 天事件是否有数据」的低频诊断信息，24h 内复用足够。
+ */
+const PROBE_CACHE_TTL_SECONDS = 24 * 3600;
 
 /** 漏斗步骤事件（用于采集链路诊断） */
 const FUNNEL_STEP_EVENTS = [
@@ -28,7 +34,8 @@ function parseRange(value: string | null): string {
 
 /**
  * 单站点漏斗报表：?funnel=login|purchase&range=28d&breakdown=deviceCategory
- * 按站点 + 日期 + 漏斗配置 + 拆分维度缓存；?refresh=1 跳过缓存读取。
+ * 缓存键只含站点 + Property + 时区 + 漏斗配置 + 拆分维度，不含全量配置 hash。
+ * ?refresh=1 跳过缓存读取；3 秒内重复刷新自动防抖。
  * 响应附带采集链路诊断（各步骤事件近 28 天是否有数据），
  * 用于区分「埋点未采集」与「真实零转化」。
  */
@@ -42,7 +49,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   const range = parseRange(url.searchParams.get("range"));
   const breakdownParam = url.searchParams.get("breakdown");
   const breakdown = breakdownParam === "deviceCategory" ? "deviceCategory" : null;
-  const forceRefresh = url.searchParams.get("refresh") === "1";
+  const forceParam = url.searchParams.get("refresh") === "1";
 
   const loaded = await loadSitesConfig(getEnv().SITES_KV);
   const site = loaded.config.sites.find((s) => s.id === id);
@@ -63,7 +70,9 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   }
 
   const cred = getCredential();
-  const cacheKey = `funnel:v1:${site.id}:${funnelId}:${range}:${breakdown ?? "total"}:${hashConfig(loaded.config)}`;
+  const tz = siteTimeZone(site);
+  const cacheKey = `funnel:v2:${site.id}:${site.propertyId}:${encodeURIComponent(tz)}:${funnelId}:${range}:${breakdown ?? "total"}`;
+  const forceRefresh = forceParam && !isForceRefreshDebounced(cacheKey);
 
   const result = await getCachedJson<Omit<FunnelResult, "fetchedAt"> & { eventProbe?: EventProbeRow[] }>(
     cacheKey,
@@ -74,14 +83,18 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
         empty.error = { code: cred.code, message: cred.message };
         return empty;
       }
-      // 漏斗主体 + 采集链路诊断（并行；诊断失败不阻塞漏斗）
-      const [funnel, probe] = await Promise.all([
-        fetchSiteFunnel(cred.cred, site, spec, range, breakdown),
-        probeEventAvailability(cred.cred, site).catch(() => [] as EventProbeRow[]),
-      ]);
-      return { ...funnel, eventProbe: probe };
+      // 漏斗主体 + 采集链路诊断（并行；诊断独立缓存，失败不阻塞漏斗）
+      const probeTask = getCachedJson<EventProbeRow[]>(
+        `funnel-probe:v2:${site.id}:${site.propertyId}`,
+        PROBE_CACHE_TTL_SECONDS,
+        () => probeEventAvailability(cred.cred, site).catch(() => [] as EventProbeRow[]),
+      )
+        .then((r) => r.data)
+        .catch(() => [] as EventProbeRow[]);
+      const funnel = await fetchSiteFunnel(cred.cred, site, spec, range, breakdown);
+      return { ...funnel, eventProbe: await probeTask };
     },
-    { forceRefresh },
+    { forceRefresh, skipCachingWhen: isQuotaCooldownData },
   );
 
   return Response.json(

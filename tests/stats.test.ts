@@ -168,7 +168,20 @@ describe("buildSiteDetail", () => {
 
   it("合计与逐日", () => {
     expect(detail.totals).toEqual({ users: 1000, pageviews: 2000, sessions: 500 });
-    expect(detail.daily.map((d) => d.date)).toEqual(["2026-11-02", "2026-11-03"]);
+    // 7d 窗口按天补零（缺失日期不再依赖 GA4 keepEmptyRows）
+    expect(detail.daily.map((d) => d.date)).toEqual([
+      "2026-10-29",
+      "2026-10-30",
+      "2026-10-31",
+      "2026-11-01",
+      "2026-11-02",
+      "2026-11-03",
+      "2026-11-04",
+    ]);
+    expect(detail.daily[0]).toEqual({ date: "2026-10-29", users: 0, pageviews: 0, sessions: 0 });
+    expect(detail.daily[4]).toEqual({ date: "2026-11-02", users: 5, pageviews: 7, sessions: 0 });
+    expect(detail.daily[5]).toEqual({ date: "2026-11-03", users: 10, pageviews: 20, sessions: 0 });
+    expect(detail.daily[6]).toEqual({ date: "2026-11-04", users: 0, pageviews: 0, sessions: 0 });
   });
 
   it("维度行与来源的双列结构", () => {

@@ -36,6 +36,7 @@ describe("GA4 请求结构（防回归）", () => {
     expect(batchRunReportsMock).toHaveBeenCalledTimes(1);
     const [, , requests] = batchRunReportsMock.mock.calls[0] as unknown as [AnyRecord, AnyRecord, AnyRecord[]];
     for (const req of requests) {
+      expect(req.keepEmptyRows).toBeUndefined();
       for (const orderBy of (req.orderBys ?? []) as Record<string, unknown>[]) {
         if (orderBy.metric) {
           // MetricOrderBy 只允许 metricName
@@ -61,7 +62,7 @@ describe("GA4 请求结构（防回归）", () => {
     }
   });
 
-  it("history 批量包含逐日与逐小时两个子报表", async () => {
+  it("history 批量包含逐日与逐小时两个子报表，且不再请求空行", async () => {
     const { fetchSiteHistory } = await import("../lib/queries");
     await fetchSiteHistory(cred, site, 0.3, new Date("2026-11-05T04:00:00Z"));
     expect(batchRunReportsMock).toHaveBeenCalledTimes(1);
@@ -73,6 +74,9 @@ describe("GA4 请求结构（防回归）", () => {
     expect(requests).toHaveLength(2);
     expect(requests[0].dimensions).toEqual([{ name: "date" }]);
     expect(requests[1].dimensions).toEqual([{ name: "dateHour" }]);
+    // keepEmptyRows 已移除：缺数据的日期/小时不返回行，由聚合层补零（省 token）
+    expect(requests[0].keepEmptyRows).toBeUndefined();
+    expect(requests[1].keepEmptyRows).toBeUndefined();
     expect(batchRunReportsMock.mock.results[0].value).toBeInstanceOf(Promise);
   });
 });

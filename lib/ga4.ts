@@ -288,10 +288,140 @@ export function mapApiError(status: number, detail: string): Ga4ApiError {
   return new Ga4ApiError("REQUEST", `GA4 请求失败（HTTP ${status}）：${raw}`, status);
 }
 
+// ---------------------------------------------------------------------------
+// 配额观测与 429 熔断
+// ---------------------------------------------------------------------------
+
+/** GA4 返回的单项配额状态（数值在 v1beta/v1alpha 中可能以字符串出现） */
+export interface GaQuotaStatus {
+  consumed: number;
+  remaining: number;
+}
+
+/** propertyQuota 解析结果（只保留响应中出现过的字段） */
+export interface GaPropertyQuota {
+  tokensPerDay?: GaQuotaStatus;
+  tokensPerHour?: GaQuotaStatus;
+  tokensPerProjectPerHour?: GaQuotaStatus;
+  concurrentRequests?: GaQuotaStatus;
+  serverErrorsPerProjectPerHour?: GaQuotaStatus;
+  potentiallyThresholdedRequestsPerHour?: GaQuotaStatus;
+}
+
+/** 小时桶余量低于该值时打告警日志（默认上限 14000/小时） */
+const LOW_TOKEN_WARNING_THRESHOLD = 3000;
+
+/** 429 之后对该属性的暂停时长：期间所有 GA4 请求本地直接失败，不打 Google */
+const QUOTA_COOLDOWN_MS = 10 * 60 * 1000;
+
+const quotaSnapshots = new Map<string, { quota: GaPropertyQuota; observedAt: string }>();
+const quotaCooldownUntil = new Map<string, number>();
+
+function parseQuotaStatus(value: unknown): GaQuotaStatus | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  const consumed = Number(record.consumed);
+  const remaining = Number(record.remaining);
+  if (!Number.isFinite(consumed) && !Number.isFinite(remaining)) return undefined;
+  return {
+    consumed: Number.isFinite(consumed) ? consumed : 0,
+    remaining: Number.isFinite(remaining) ? remaining : 0,
+  };
+}
+
+/** 解析响应中的 propertyQuota（请求需带 returnPropertyQuota: true） */
+export function parsePropertyQuota(value: unknown): GaPropertyQuota | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const record = value as Record<string, unknown>;
+  const quota: GaPropertyQuota = {};
+  let found = false;
+  for (const key of [
+    "tokensPerDay",
+    "tokensPerHour",
+    "tokensPerProjectPerHour",
+    "concurrentRequests",
+    "serverErrorsPerProjectPerHour",
+    "potentiallyThresholdedRequestsPerHour",
+  ] as const) {
+    const status = parseQuotaStatus(record[key]);
+    if (status) {
+      quota[key] = status;
+      found = true;
+    }
+  }
+  return found ? quota : undefined;
+}
+
+/** 记录响应中的 propertyQuota；小时桶余量偏低时打日志 */
+function recordPropertyQuota(propertyId: string, raw: unknown): void {
+  const quota = parsePropertyQuota(raw);
+  if (!quota) return;
+  quotaSnapshots.set(propertyId, { quota, observedAt: new Date().toISOString() });
+  const project = quota.tokensPerProjectPerHour?.remaining;
+  const hourly = quota.tokensPerHour?.remaining;
+  if (
+    (project != null && project <= LOW_TOKEN_WARNING_THRESHOLD) ||
+    (hourly != null && hourly <= LOW_TOKEN_WARNING_THRESHOLD)
+  ) {
+    console.warn(
+      `[GA4 配额] property ${propertyId} 小时桶余量偏低：` +
+        `tokensPerProjectPerHour=${project ?? "?"} tokensPerHour=${hourly ?? "?"}`,
+    );
+  }
+}
+
+/** 最近观测到的各属性配额状态（内存级 best-effort，供 /api/health 展示） */
+export function getQuotaSnapshot(): Record<string, { quota: GaPropertyQuota; observedAt: string }> {
+  return Object.fromEntries(quotaSnapshots);
+}
+
+/** 仍在冷却中的属性 → 剩余秒数 */
+export function getQuotaCooldowns(now: number = Date.now()): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const [propertyId, until] of quotaCooldownUntil) {
+    if (until > now) {
+      result[propertyId] = Math.ceil((until - now) / 1000);
+    } else {
+      quotaCooldownUntil.delete(propertyId);
+    }
+  }
+  return result;
+}
+
+export function isQuotaCoolingDown(propertyId: string, now: number = Date.now()): boolean {
+  const until = quotaCooldownUntil.get(propertyId);
+  if (until == null) return false;
+  if (until <= now) {
+    quotaCooldownUntil.delete(propertyId);
+    return false;
+  }
+  return true;
+}
+
+/** 429 后标记冷却：切断「重试 + 手动刷新 → 拖垮全站」的正反馈 */
+export function markQuotaExhausted(propertyId: string, now: number = Date.now()): void {
+  quotaCooldownUntil.set(propertyId, now + QUOTA_COOLDOWN_MS);
+  console.warn(
+    `[GA4 配额] property ${propertyId} 返回 429，暂停其请求 ${QUOTA_COOLDOWN_MS / 60_000} 分钟（熔断冷却）`,
+  );
+}
+
+/** 清空配额观测与冷却状态（测试用） */
+export function clearQuotaStateForTest(): void {
+  quotaSnapshots.clear();
+  quotaCooldownUntil.clear();
+}
+
+interface ApiFetchOptions {
+  /** 用于配额观测的属性 ID */
+  propertyId?: string;
+}
+
 async function apiFetch(
   url: string,
   token: string,
   body: unknown,
+  options: ApiFetchOptions = {},
   attempt = 0,
 ): Promise<unknown> {
   let res: Response;
@@ -309,30 +439,63 @@ async function apiFetch(
     // 网络抖动/超时：限流式重试一次
     if (attempt === 0) {
       await sleep(500 + Math.random() * 500);
-      return apiFetch(url, token, body, attempt + 1);
+      return apiFetch(url, token, body, options, attempt + 1);
     }
     throw new Ga4ApiError("REQUEST", `请求 GA4 API 失败：${describeNetworkError(err)}`);
   }
 
   if (res.ok) {
+    let data: unknown = {};
     try {
-      return await res.json();
+      data = await res.json();
     } catch {
-      return {};
+      // 空/非 JSON 响应按空对象处理
     }
+    if (options.propertyId) {
+      recordPropertyQuota(options.propertyId, (data as { propertyQuota?: unknown }).propertyQuota);
+    }
+    return data;
   }
 
   const detail = await readGoogleError(res);
-  // 429/5xx 视为临时故障，重试一次
-  if ((res.status === 429 || res.status >= 500) && attempt === 0) {
+  // 5xx 视为临时故障重试一次（官方建议退避）；429 不重试——配额桶不会在
+  // 毫秒级恢复，重试只会把已耗尽的桶敲得更响，由熔断逻辑接管
+  if (res.status >= 500 && attempt === 0) {
     await sleep(600 + Math.random() * 600);
-    return apiFetch(url, token, body, attempt + 1);
+    return apiFetch(url, token, body, options, attempt + 1);
   }
   throw mapApiError(res.status, detail);
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * 带配额防护的报表请求：冷却期内直接本地失败（不发网络请求）；429 触发熔断；
+ * 请求体自动附加 returnPropertyQuota: true 以观测各属性 token 消耗。
+ */
+async function guardedFetch(
+  cred: ServiceAccountCredentials,
+  propertyId: string,
+  url: string,
+  body: unknown,
+): Promise<unknown> {
+  if (isQuotaCoolingDown(propertyId)) {
+    const remainingSec = getQuotaCooldowns()[propertyId] ?? QUOTA_COOLDOWN_MS / 1000;
+    throw new Ga4ApiError(
+      "QUOTA_COOLDOWN",
+      `GA4 配额冷却中：该站点刚触发 429，已暂停对其请求（约 ${Math.max(1, Math.ceil(remainingSec / 60))} 分钟后自动恢复），避免继续消耗配额。`,
+    );
+  }
+  const token = await getAccessToken(cred);
+  const request = { ...(body as Record<string, unknown>), returnPropertyQuota: true };
+  try {
+    return await apiFetch(url, token, request, { propertyId });
+  } catch (err) {
+    if (err instanceof Ga4ApiError && err.code === "QUOTA") markQuotaExhausted(propertyId);
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -349,8 +512,7 @@ async function postReport(
   method: "runReport" | "batchRunReports" | "runRealtimeReport",
   body: unknown,
 ): Promise<unknown> {
-  const token = await getAccessToken(cred);
-  return apiFetch(propertyUrl(propertyId, method), token, body);
+  return guardedFetch(cred, propertyId, propertyUrl(propertyId, method), body);
 }
 
 /** 标准报表（历史统计） */
@@ -531,7 +693,6 @@ export async function runFunnelReport(
   propertyId: string,
   request: GaRunFunnelReportRequest,
 ): Promise<GaFunnelReportResponse> {
-  const token = await getAccessToken(cred);
   const body: Record<string, unknown> = {
     dateRanges: request.dateRanges,
     funnel: {
@@ -549,5 +710,5 @@ export async function runFunnelReport(
     body.segments = [toApiExcludeSegment(request.excludeSegment)];
   }
   const url = `${ALPHA_API_BASE}/properties/${encodeURIComponent(propertyId)}:runFunnelReport`;
-  return (await apiFetch(url, token, body)) as GaFunnelReportResponse;
+  return (await guardedFetch(cred, propertyId, url, body)) as GaFunnelReportResponse;
 }

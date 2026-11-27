@@ -159,14 +159,3 @@ export function normalizeSiteInput(input: Partial<SiteConfig>): Partial<SiteConf
 export function siteTimeZone(site: Pick<SiteConfig, "timeZone">): string {
   return site.timeZone?.trim() || DEFAULT_TIME_ZONE;
 }
-
-/** FNV-1a 短哈希：用于把配置内容并入缓存键（配置变更后自动换新键） */
-export function hashConfig(config: SitesConfig): string {
-  const json = JSON.stringify(config);
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < json.length; i += 1) {
-    hash ^= json.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(36);
-}

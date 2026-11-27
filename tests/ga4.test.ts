@@ -1,10 +1,16 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearQuotaStateForTest,
   getAccessToken,
+  getQuotaCooldowns,
+  getQuotaSnapshot,
+  isQuotaCoolingDown,
   mapApiError,
   normalizePropertyId,
+  parsePropertyQuota,
   parseServiceAccount,
   pemToPkcs8,
+  runReport,
 } from "../lib/ga4";
 
 function b64UrlDecode(value: string): string {
@@ -32,6 +38,10 @@ async function makeTestCredentials(email: string) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+beforeEach(() => {
+  clearQuotaStateForTest();
 });
 
 describe("parseServiceAccount", () => {
@@ -130,5 +140,104 @@ describe("getAccessToken", () => {
       vi.fn(async () => new Response(JSON.stringify({ error: { message: "invalid_grant" } }), { status: 400 })),
     );
     await expect(getAccessToken(cred)).rejects.toMatchObject({ code: "AUTH" });
+  });
+});
+
+/** 同时模拟 OAuth 端点与 GA4 数据端点的 fetch（凭据 email 唯一，token 缓存互不干扰） */
+function stubGa4Fetch(handlers: {
+  onToken?: () => Response;
+  onApi: (url: string, body: string) => Response;
+}): { apiUrls: string[]; apiBodies: string[] } {
+  const apiUrls: string[] = [];
+  const apiBodies: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const href = String(url);
+      if (href.startsWith("https://oauth2.googleapis.com/token")) {
+        return handlers.onToken?.() ?? new Response(JSON.stringify({ access_token: "test-token", expires_in: 3600 }), { status: 200 });
+      }
+      apiUrls.push(href);
+      const body = String(init?.body ?? "");
+      apiBodies.push(body);
+      return handlers.onApi(href, body);
+    }),
+  );
+  return { apiUrls, apiBodies };
+}
+
+describe("配额观测与 429 熔断", () => {
+  it("请求自动携带 returnPropertyQuota，响应中的配额被记录到快照", async () => {
+    const { cred } = await makeTestCredentials(`q${Date.now()}@test.iam.gserviceaccount.com`);
+    const { apiUrls, apiBodies } = stubGa4Fetch({
+      onApi: (url) => {
+        expect(url).toContain("/properties/123456:runReport");
+        return new Response(
+          JSON.stringify({
+            rows: [],
+            propertyQuota: {
+              tokensPerDay: { consumed: 50, remaining: "199950" },
+              tokensPerProjectPerHour: { consumed: 10, remaining: 13000 },
+            },
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    await runReport(cred, "123456", { metrics: [{ name: "activeUsers" }] });
+
+    expect(apiUrls).toHaveLength(1);
+    expect(JSON.parse(apiBodies[0]).returnPropertyQuota).toBe(true);
+    expect(getQuotaSnapshot()["123456"].quota.tokensPerProjectPerHour).toEqual({
+      consumed: 10,
+      remaining: 13000,
+    });
+    expect(getQuotaSnapshot()["123456"].quota.tokensPerDay).toEqual({ consumed: 50, remaining: 199950 });
+  });
+
+  it("429 不重试，且触发该属性 10 分钟冷却", async () => {
+    const { cred } = await makeTestCredentials(`q${Date.now() + 1}@test.iam.gserviceaccount.com`);
+    const { apiUrls } = stubGa4Fetch({
+      onApi: () => new Response(JSON.stringify({ error: { message: "Exhausted property quota" } }), { status: 429 }),
+    });
+
+    await expect(runReport(cred, "234567", { metrics: [{ name: "activeUsers" }] })).rejects.toMatchObject({
+      code: "QUOTA",
+    });
+    // 429 不再自动重试：只发一次 API 请求
+    expect(apiUrls).toHaveLength(1);
+    expect(isQuotaCoolingDown("234567")).toBe(true);
+    expect(getQuotaCooldowns()["234567"]).toBeGreaterThan(0);
+  });
+
+  it("冷却期内的请求本地直接失败，不再发网络请求", async () => {
+    const { cred } = await makeTestCredentials(`q${Date.now() + 2}@test.iam.gserviceaccount.com`);
+    const { apiUrls } = stubGa4Fetch({
+      onApi: () => new Response(JSON.stringify({ error: { message: "quota" } }), { status: 429 }),
+    });
+
+    await expect(runReport(cred, "345678", {})).rejects.toMatchObject({ code: "QUOTA" });
+    await expect(runReport(cred, "345678", {})).rejects.toMatchObject({ code: "QUOTA_COOLDOWN" });
+    // 第一次 429 之后再无网络请求（第二次由冷却直接拦截）
+    expect(apiUrls).toHaveLength(1);
+  });
+});
+
+describe("parsePropertyQuota", () => {
+  it("解析字段并容忍字符串数值", () => {
+    const quota = parsePropertyQuota({
+      tokensPerHour: { consumed: 1, remaining: "39999" },
+      concurrentRequests: { consumed: 0, remaining: 10 },
+    });
+    expect(quota?.tokensPerHour).toEqual({ consumed: 1, remaining: 39999 });
+    expect(quota?.concurrentRequests).toEqual({ consumed: 0, remaining: 10 });
+    expect(quota?.tokensPerDay).toBeUndefined();
+  });
+
+  it("非法输入返回 undefined", () => {
+    expect(parsePropertyQuota(undefined)).toBeUndefined();
+    expect(parsePropertyQuota({})).toBeUndefined();
+    expect(parsePropertyQuota("x")).toBeUndefined();
   });
 });

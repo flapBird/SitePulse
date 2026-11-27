@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { clearMemoryCache, getCachedJson } from "../lib/cache";
+import {
+  clearMemoryCache,
+  getCachedJson,
+  isForceRefreshDebounced,
+  isQuotaCooldownData,
+} from "../lib/cache";
 
 describe("getCachedJson", () => {
   it("TTL 内命中缓存，loader 只执行一次", async () => {
@@ -48,5 +53,56 @@ describe("getCachedJson", () => {
     await expect(getCachedJson("test:k4", 60, loader)).rejects.toThrow("boom");
     await expect(getCachedJson("test:k4", 60, loader)).rejects.toThrow("boom");
     expect(loader).toHaveBeenCalledTimes(2);
+  });
+
+  it("skipCachingWhen 命中时不写缓存", async () => {
+    clearMemoryCache();
+    let n = 0;
+    const loader = async () => ({ error: { code: "QUOTA_COOLDOWN" }, call: ++n });
+    const first = await getCachedJson("test:k5", 300, loader, { skipCachingWhen: isQuotaCooldownData });
+    const second = await getCachedJson("test:k5", 300, loader, { skipCachingWhen: isQuotaCooldownData });
+    expect(first.fromCache).toBe(false);
+    expect(second.fromCache).toBe(false);
+    expect(second.data.call).toBe(2);
+
+    // 恢复正常结果后照常回写
+    const ok = await getCachedJson("test:k5", 300, async () => ({ error: undefined, call: 9 }), {
+      skipCachingWhen: isQuotaCooldownData,
+    });
+    const hit = await getCachedJson("test:k5", 300, async () => ({ error: undefined, call: 10 }), {
+      skipCachingWhen: isQuotaCooldownData,
+    });
+    expect(ok.fromCache).toBe(false);
+    expect(hit.fromCache).toBe(true);
+    expect(hit.data.call).toBe(9);
+  });
+});
+
+describe("isForceRefreshDebounced", () => {
+  it("窗口内的连续 force 只放行第一次", () => {
+    clearMemoryCache();
+    const t0 = 1_000_000;
+    expect(isForceRefreshDebounced("k", 3000, t0)).toBe(false);
+    expect(isForceRefreshDebounced("k", 3000, t0 + 1000)).toBe(true);
+    expect(isForceRefreshDebounced("k", 3000, t0 + 2999)).toBe(true);
+    expect(isForceRefreshDebounced("k", 3000, t0 + 3000)).toBe(false);
+  });
+
+  it("不同 key 互不影响", () => {
+    clearMemoryCache();
+    const t0 = 2_000_000;
+    expect(isForceRefreshDebounced("a", 3000, t0)).toBe(false);
+    expect(isForceRefreshDebounced("b", 3000, t0)).toBe(false);
+    expect(isForceRefreshDebounced("a", 3000, t0 + 500)).toBe(true);
+    expect(isForceRefreshDebounced("b", 3000, t0 + 500)).toBe(true);
+  });
+});
+
+describe("isQuotaCooldownData", () => {
+  it("按 error.code 识别冷却结果", () => {
+    expect(isQuotaCooldownData({ error: { code: "QUOTA_COOLDOWN" } })).toBe(true);
+    expect(isQuotaCooldownData({ error: { code: "QUOTA" } })).toBe(false);
+    expect(isQuotaCooldownData({})).toBe(false);
+    expect(isQuotaCooldownData(undefined)).toBe(false);
   });
 });

@@ -282,19 +282,28 @@ function breakdownFromReport(
   return rows;
 }
 
+/** 各详情范围的逐日窗口天数（today/yesterday 为 1 天） */
+const RANGE_WINDOW_DAYS: Record<RangeKey, number> = { today: 1, yesterday: 1, "7d": 7, "30d": 30 };
+
 export function buildSiteDetail(input: DetailInput): SiteDetail {
   const now = input.now ?? new Date();
 
   const totalsRow = (input.totalsReport.rows ?? [])[0];
   const totals = totalsRow ? rowToMetricSet(totalsRow) : EMPTY;
 
-  const daily: DailyPoint[] = (input.dailyReport.rows ?? [])
-    .map((row) => {
-      const date = row.dimensionValues?.[0]?.value ?? "";
-      return { date: formatGaDate(date), ...rowToMetricSet(row) };
-    })
-    .filter((p) => /^\d{4}-\d{2}-\d{2}$/.test(p.date))
-    .sort((a, b) => a.date.localeCompare(b.date));
+  // 逐日曲线：按范围窗口补零（与 buildSiteHistory 一致），
+  // 因此 GA4 侧可不开 keepEmptyRows，缺数据的天不再返回行
+  const byDate = new Map<string, MetricSet>();
+  for (const row of input.dailyReport.rows ?? []) {
+    const date = formatGaDate(row.dimensionValues?.[0]?.value ?? "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue;
+    byDate.set(date, addMetric(byDate.get(date) ?? EMPTY, rowToMetricSet(row)));
+  }
+  const daily: DailyPoint[] = [];
+  for (let offset = -(RANGE_WINDOW_DAYS[input.range] - 1); offset <= 0; offset += 1) {
+    const date = formatGaDate(gaDateCompact(offset, input.timeZone, now));
+    daily.push({ date, ...(byDate.get(date) ?? EMPTY) });
+  }
 
   return {
     siteId: input.siteId,

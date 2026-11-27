@@ -26,8 +26,8 @@ import type {
   SiteRealtime,
 } from "./types";
 
-/** 同时在途的站点查询数上限 */
-const MAX_CONCURRENCY = 8;
+/** 同时在途的站点查询数上限（聚合接口按站点 fan-out 时复用） */
+export const MAX_CONCURRENCY = 8;
 
 function timeZoneOf(site: SiteConfig): string {
   return site.timeZone?.trim() || DEFAULT_TIME_ZONE;
@@ -86,17 +86,17 @@ export async function fetchSiteHistory(
 ): Promise<SiteHistory> {
   const tz = timeZoneOf(site);
   const metrics = [{ name: "totalUsers" }, { name: "screenPageViews" }, { name: "sessions" }];
+  // 不开 keepEmptyRows：缺数据的日期/小时不返回行（聚合层会补零），
+  // 低流量日不再按满行支付 token（60 天逐日 + 48 小时逐时省大头）
   const dailyRequest: GaRunReportRequest = {
     dateRanges: [{ startDate: zonedDate(-59, tz, now), endDate: zonedDate(0, tz, now) }],
     dimensions: [{ name: "date" }],
     metrics,
-    keepEmptyRows: true,
   };
   const hourlyRequest: GaRunReportRequest = {
     dateRanges: [{ startDate: zonedDate(-1, tz, now), endDate: zonedDate(0, tz, now) }],
     dimensions: [{ name: "dateHour" }],
     metrics,
-    keepEmptyRows: true,
   };
 
   try {
@@ -192,7 +192,6 @@ export async function fetchSiteDetail(
           dateRanges,
           dimensions: [{ name: "date" }],
           metrics,
-          keepEmptyRows: true,
         },
         {
           dateRanges,

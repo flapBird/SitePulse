@@ -1,8 +1,8 @@
-import { getCachedJson } from "@/lib/cache";
+import { getCachedJson, isForceRefreshDebounced, isQuotaCooldownData } from "@/lib/cache";
 import { getCredential, getEnv } from "@/lib/env";
 import { requireSession } from "@/lib/guards";
 import { DETAIL_RANGE_LABELS, fetchSiteDetail } from "@/lib/queries";
-import { hashConfig, loadSitesConfig } from "@/lib/sites";
+import { loadSitesConfig, siteTimeZone } from "@/lib/sites";
 import type { RangeKey, SiteDetail } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -17,7 +17,9 @@ function parseRange(value: string | null): RangeKey {
 
 /**
  * 单站点详情：国家/设备/热门页面/流量来源 + 范围趋势。
- * 结果缓存 5 分钟；?refresh=1 跳过缓存读取。
+ * 缓存键只含真正影响数据的字段（站点 + Property + 时区 + 范围），
+ * 不含全量配置 hash：其他站点的增删改不再导致本站缓存失效。
+ * ?refresh=1 跳过缓存读取；3 秒内重复刷新自动防抖。
  */
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   const denied = await requireSession(request);
@@ -26,7 +28,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   const { id } = await context.params;
   const url = new URL(request.url);
   const range = parseRange(url.searchParams.get("range"));
-  const forceRefresh = url.searchParams.get("refresh") === "1";
+  const forceParam = url.searchParams.get("refresh") === "1";
 
   const loaded = await loadSitesConfig(getEnv().SITES_KV);
   const site = loaded.config.sites.find((s) => s.id === id);
@@ -35,7 +37,8 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   }
 
   const cred = getCredential();
-  const cacheKey = `detail:v1:${site.id}:${range}:${hashConfig(loaded.config)}`;
+  const cacheKey = `detail:v2:${site.id}:${site.propertyId}:${encodeURIComponent(siteTimeZone(site))}:${range}`;
+  const forceRefresh = forceParam && !isForceRefreshDebounced(cacheKey);
 
   const result = await getCachedJson<Omit<SiteDetail, "fetchedAt">>(
     cacheKey,
@@ -56,7 +59,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
       }
       return fetchSiteDetail(cred.cred, site, range);
     },
-    { forceRefresh },
+    { forceRefresh, skipCachingWhen: isQuotaCooldownData },
   );
 
   return Response.json(

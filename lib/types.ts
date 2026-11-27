@@ -1,7 +1,9 @@
 /**
  * 全局共享类型：站点配置、GA4 查询结果、聚合后的统计数据。
- * 纯类型模块，前后端共用，不引入任何运行时依赖。
+ * 前后端共用；仅引入 lib/ga4 的纯类型（不产生运行时依赖）。
  */
+
+import type { GaPropertyQuota } from "./ga4";
 
 /** 单个站点配置（config/sites.json 种子与 KV 存储共用此结构） */
 export interface SiteConfig {
@@ -207,4 +209,10 @@ export interface HealthResponse {
   kvWarning?: string;
   siteCount: number;
   source: SitesSource;
+  /** GA4 配额观测：各属性最近一次响应带回的 propertyQuota 快照（仅诊断用，前端可忽略） */
+  quota?: {
+    properties: Record<string, { quota: GaPropertyQuota; observedAt: string }>;
+    /** 仍处于 429 熔断冷却中的属性 → 剩余秒数 */
+    coolingDown: Record<string, number>;
+  };
 }
